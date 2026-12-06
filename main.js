@@ -93,6 +93,8 @@ class PreviewGalleryView extends BasesView {
     this.hoverPopover = null;
     this.containerEl = containerEl.createDiv({ cls: "note-gallery" });
     this.renderId = 0;
+    plugin.views.add(this);
+    this.register(() => plugin.views.delete(this));
     plugin.takeOverNewButton(this);
   }
 
@@ -225,15 +227,36 @@ class PreviewGalleryView extends BasesView {
 
     this.plugin.getPreview(file).then(({ text, cover }) => {
       if (renderId !== this.renderId) return;
-      previewEl.setText(text);
-      if (!coverEl) return;
-      if (cover) {
-        coverEl.createEl("img", { attr: { src: cover, loading: "lazy", alt: "" } });
-      } else {
-        coverEl.addClass("is-empty");
-      }
+      this.applyPreview(previewEl, coverEl, text, cover);
     });
     return card;
+  }
+
+  applyPreview(previewEl, coverEl, text, cover) {
+    previewEl.setText(text);
+    if (!coverEl) return;
+    coverEl.empty();
+    if (cover) {
+      coverEl.removeClass("is-empty");
+      coverEl.createEl("img", { attr: { src: cover, loading: "lazy", alt: "" } });
+    } else {
+      coverEl.addClass("is-empty");
+    }
+  }
+
+  refreshCard(file) {
+    const cards = [...this.containerEl.querySelectorAll(".note-gallery-card")]
+      .filter((el) => el.dataset.path === file.path);
+    if (!cards.length) return;
+    const renderId = this.renderId;
+    this.plugin.getPreview(file).then(({ text, cover }) => {
+      if (renderId !== this.renderId) return;
+      for (const card of cards) {
+        const previewEl = card.querySelector(".note-gallery-preview");
+        if (!previewEl) continue;
+        this.applyPreview(previewEl, card.querySelector(".note-gallery-cover"), text, cover);
+      }
+    });
   }
 }
 
@@ -387,6 +410,7 @@ module.exports = class PreviewGalleryPlugin extends Plugin {
     // Only on app start — not when the plugin is turned on mid-session.
     if (!this.app.workspace.layoutReady) this.app.workspace.onLayoutReady(() => this.openStartupFile());
     this.cache = new Map();
+    this.views = new Set();
 
     this.registerBasesView(VIEW_TYPE, {
       name: "Preview gallery",
@@ -436,8 +460,21 @@ module.exports = class PreviewGalleryPlugin extends Plugin {
       editorCallback: (editor, ctx) => this.embedBaseView(editor, ctx.file),
     });
 
+    this.registerEvent(this.app.vault.on("modify", (file) => this.onFileModified(file)));
     this.registerEvent(this.app.vault.on("delete", (file) => this.cache.delete(file.path)));
     this.registerEvent(this.app.vault.on("rename", (_file, oldPath) => this.cache.delete(oldPath)));
+  }
+
+  onFileModified(file) {
+    this.cache.delete(file.path);
+    if (file.extension !== "md") return;
+    for (const view of this.views) {
+      if (!view.containerEl.isConnected) {
+        this.views.delete(view);
+        continue;
+      }
+      view.refreshCard(file);
+    }
   }
 
   async openStartupFile() {
@@ -463,6 +500,7 @@ module.exports = class PreviewGalleryPlugin extends Plugin {
   onunload() {
     for (const [menu, original] of this.patchedMenus) menu.open = original;
     this.patchedMenus.clear();
+    this.views.clear();
   }
 
   // The Bases toolbar "+ New" creates the note and shows it in a popover.
@@ -627,13 +665,14 @@ module.exports = class PreviewGalleryPlugin extends Plugin {
 
   async getPreview(file) {
     const hit = this.cache.get(file.path);
-    if (hit && hit.mtime === file.stat.mtime) return hit;
+    if (hit && hit.mtime === file.stat.mtime && hit.size === file.stat.size) return hit;
 
     const content = await this.app.vault.cachedRead(file);
     // Excalidraw drawings are stored as markdown; their text is only a warning banner.
     const isDrawing = this.app.metadataCache.getFileCache(file)?.frontmatter?.["excalidraw-plugin"] != null;
     const result = {
       mtime: file.stat.mtime,
+      size: file.stat.size,
       text: isDrawing ? "Excalidraw drawing" : trimLead(toPreviewText(content), file.basename),
       cover: this.findCover(file, content),
     };
